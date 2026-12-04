@@ -24,6 +24,7 @@ from app.config import DB_PATH, SCHEMA_DATA_DIR, ACCESS_POLICY_FILE, AUTO_EXPOSE
 
 log = logging.getLogger("nlq_sql")
 _cache: dict | None = None
+_types_cache: dict | None = None
 
 
 def _load_json(name: str, default):
@@ -101,8 +102,23 @@ def get_catalog() -> dict:
 
 
 def reset_cache() -> None:
-    global _cache
+    global _cache, _types_cache
     _cache = None
+    _types_cache = None
+
+
+def column_types() -> dict[str, dict[str, str]]:
+    """{table (lower): {column (lower): declared type, upper case}} from the live DB
+    ({} when the DB does not exist yet). The catalog itself keeps a description
+    instead of the type when one is documented, so lint rules read types here."""
+    global _types_cache
+    if _types_cache is None:
+        live = _introspect()
+        if live is None:
+            return {}
+        _types_cache = {t.lower(): {c.lower(): (ty or "").upper() for c, ty in m["columns"].items()}
+                        for t, m in live.items()}
+    return _types_cache
 
 
 def readable_columns() -> dict[str, set[str]]:

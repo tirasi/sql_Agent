@@ -33,6 +33,10 @@ These are recognised in the parsed query (sqlglot AST) and rewritten:
 7. derived_projection  "What was the difference ...?" returned CZK total, EUR total
                        AND the difference. When one output is computed from the
                        others (a - b, a / b ...), the components are dropped.
+10. superlative_group  "Which event has the HIGHEST spend-to-budget ratio?" answered with
+                       SELECT event, MAX(spent/amount) ... GROUP BY event: one row per
+                       event, nothing is ranked. -> ORDER BY <aggregate> DESC/ASC LIMIT 1
+                       (and the aggregate leaves SELECT unless the question asks for it).
 5. ranking_projection  "Which year ... the most ...?" returned the year AND the
                        total it was ranked by. A who/which + most/least
                        question asks for the identity only: aggregate columns
@@ -40,13 +44,24 @@ These are recognised in the parsed query (sqlglot AST) and rewritten:
 
 Every rule only fires on a clear pattern; anything unparseable is left
 alone. Callers validate the result and fall back to the original SQL.
+
+lint_sql() is the second half of this file: mistakes that cannot be rewritten
+safely (the right query is unknown) but are recognisable and wrong for ANY
+database, so the validation node rejects the query with a named complaint:
+
+  self_compare_join   t3.client_id = t3.client_id  (always true, joins nothing)
+  sum_text_column     SUM/AVG over a column whose values are text, not numbers
+  cartesian_join      a joined table that nothing connects and nothing uses
+  hint_ignored        the Hint's own values/thresholds appear nowhere in the query
+and warnings (never blocking, shown in the failure report):
+  unused_join, superlative_group
 """
 
 import re
 import sqlglot
 from sqlglot import exp
 
-from app.schema.catalog import get_catalog, get_relationships
+from app.schema.catalog import get_catalog, get_relationships, column_types
 
 _AGG = (exp.Sum, exp.Count, exp.Avg, exp.Max, exp.Min)
 _PRED = (exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.Like, exp.In, exp.Is,
@@ -308,6 +323,56 @@ def _derived_projection(select: exp.Select, question: str, notes: list) -> None:
                  + ", ".join(e.alias_or_name for e in drop))
 
 
+# ---------------------------------------------------------------- superlative_group
+
+_SUPER_STRICT = re.compile(r"\b(most|least|highest|lowest|max(?:imum)?|min(?:imum)?|largest|smallest|biggest|"
+                           r"best|worst|fewest|greatest)\b", re.IGNORECASE)
+_WHICH = re.compile(r"\b(which|who|whose)\b", re.IGNORECASE)
+_NOT_ONE_ROW = re.compile(r"\b(top\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)|each|every|list|per)\b",
+                          re.IGNORECASE)
+_ASC_WORDS = re.compile(r"\b(least|lowest|min(?:imum)?|smallest|fewest|worst)\b", re.IGNORECASE)
+
+
+def _superlative_target(select: exp.Select, question: str):
+    """(aggregate node, descending?) when this query answers a 'which ... most/highest'
+    question with an aggregate in SELECT + GROUP BY and nothing ranked; else None."""
+    q = question.split("\nHint:")[0]
+    if not (_WHICH.search(q) and _SUPER_STRICT.search(q)) or _NOT_ONE_ROW.search(q):
+        return None
+    if not select.args.get("group") or select.args.get("order") or select.args.get("limit") \
+            or select.args.get("having"):
+        return None
+    aggs = [e.unalias() for e in select.selects if isinstance(e.unalias(), _AGG)]
+    if len(aggs) != 1:
+        return None
+    agg = aggs[0]
+    if isinstance(agg, exp.Max):
+        desc = True
+    elif isinstance(agg, exp.Min):
+        desc = False
+    else:
+        desc = not _ASC_WORDS.search(q)
+    return agg, desc
+
+
+def _superlative_group(select: exp.Select, question: str, notes: list) -> None:
+    target = _superlative_target(select, question)
+    if not target:
+        return
+    agg, desc = target
+    # nulls_first matches SQLite's own default (NULL sorts as the smallest value), so no
+    # "NULLS LAST" is written: older SQLite versions do not understand that syntax
+    select.set("order", exp.Order(expressions=[exp.Ordered(this=agg.copy(), desc=desc, nulls_first=not desc)]))
+    select.set("limit", exp.Limit(expression=exp.Literal.number(1)))
+    keep = [e for e in select.selects if not isinstance(e.unalias(), _AGG)]
+    dropped = ""
+    if keep and not _ASKS_FOR_NUMBER.search(question.split("\nHint:")[0]):
+        select.set("expressions", keep)
+        dropped = " (aggregate left the SELECT list)"
+    notes.append(f"superlative_group: 'which ... most/least' needs ranking -> ORDER BY {agg.sql('sqlite')} "
+                 f"{'DESC' if desc else 'ASC'} LIMIT 1{dropped}")
+
+
 # ---------------------------------------------------------------- entry point
 
 def improve_sql(sql: str, question: str) -> tuple[str, list[str]]:
@@ -329,6 +394,7 @@ def improve_sql(sql: str, question: str) -> tuple[str, list[str]]:
         _derived_projection(tree, question, notes)
         _fanout_ranking(tree, question, notes)
         _period_grouping(tree, question, notes)
+        _superlative_group(tree, question, notes)
         _ranking_projection(tree, question, notes)
         # projections may have removed a column that was only grouped on (BIRD 1528:
         # Segment dropped, GROUP BY Segment left behind) -> check the GROUP BY again
@@ -339,3 +405,211 @@ def improve_sql(sql: str, question: str) -> tuple[str, list[str]]:
     except Exception:
         return sql, []
     return (tree.sql(dialect="sqlite") if notes else sql), notes
+
+
+# ---------------------------------------------------------------- lint
+
+_NUMBER = re.compile(r"^\s*[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?\s*$")
+_HINT = re.compile(r"\bhint\s*:(.*)", re.IGNORECASE | re.DOTALL)
+_HINT_CMP = re.compile(r"""([A-Za-z_][\w.]*)\s*(?:=|<>|!=|>=|<=|>|<)\s*(?:'([^']*)'|"([^"]*)"|(-?\d+(?:\.\d+)?))""")
+
+
+def _is_text_column(table: str, column: str) -> str | None:
+    """An example value if this column is declared text AND holds non-numeric text, else None.
+    (A TEXT column that stores numbers is fine to SUM.)"""
+    ctype = column_types().get(table.lower(), {}).get(column.lower(), "")
+    if not any(k in ctype for k in ("CHAR", "TEXT", "CLOB")):
+        return None
+    from app.schema.retriever import column_examples       # local: avoids an import cycle
+    examples = {k.lower(): v for k, v in column_examples(table).items()}.get(column.lower()) or []
+    return next((v for v in examples if not _NUMBER.match(str(v))), None)
+
+
+def _alias_of(col: exp.Column, tables: dict[str, str]) -> str | None:
+    """Lower-case alias/name this column refers to; unqualified columns are resolved by owner."""
+    if col.table:
+        return col.table.lower() if col.table.lower() in tables else None
+    cat = get_catalog()
+    owners = [a for a, real in tables.items()
+              if col.name.lower() in {c.lower() for c in cat.get(real, {}).get("columns", {})}]
+    return owners[0] if len(owners) == 1 else None
+
+
+def _own_select(node: exp.Expression, select: exp.Select) -> bool:
+    return node.find_ancestor(exp.Select) is select
+
+
+def _lint_self_compare(select: exp.Select, out: list) -> None:
+    for eq in select.find_all(exp.EQ):
+        a, b = eq.this, eq.expression
+        if _own_select(eq, select) and isinstance(a, exp.Column) and isinstance(b, exp.Column) \
+                and a.name.lower() == b.name.lower() and (a.table or "").lower() == (b.table or "").lower():
+            out.append({"kind": "self_compare_join", "severity": "error", "message": (
+                f"[self_compare_join] `{eq.sql('sqlite')}` compares a column with itself, so it is always true "
+                f"and joins nothing. Join each table to a DIFFERENT table using the join paths.")})
+
+
+def _lint_sum_text(select: exp.Select, out: list) -> None:
+    tables = _tables_in(select)
+    for agg in select.find_all(exp.Sum, exp.Avg):
+        arg = agg.this
+        if not (_own_select(agg, select) and isinstance(arg, exp.Column)):
+            continue
+        table = _table_of(arg, tables)
+        example = table and _is_text_column(table, arg.name)
+        if example:
+            out.append({"kind": "sum_text_column", "severity": "error", "message": (
+                f"[sum_text_column] {type(agg).__name__.upper()}({arg.sql('sqlite')}) adds up {table}.{arg.name}, "
+                f"a text column (values like '{example}'), not a number. Use COUNT, or the numeric column "
+                f"the question means.")})
+
+
+def _lint_joins(select: exp.Select, out: list) -> None:
+    joins = select.args.get("joins") or []
+    if not joins:
+        return
+    tables = _tables_in(select)
+    for join in joins:
+        target = join.this
+        if not isinstance(target, exp.Table):
+            continue
+        alias = (target.alias or target.name).lower()
+        on, using = join.args.get("on"), join.args.get("using")
+        on_ids = {id(c) for c in on.find_all(exp.Column)} if on is not None else set()
+        if using:
+            connected = True
+        elif on is None:
+            connected = False
+        else:
+            connected = bool({_alias_of(c, tables) for c in on.find_all(exp.Column)} - {alias, None})
+        used = sum(1 for c in select.find_all(exp.Column)
+                   if _own_select(c, select) and id(c) not in on_ids and _alias_of(c, tables) == alias)
+        for other in joins:                      # a later JOIN ... ON that uses this table counts as using it
+            if other is not join and other.args.get("on") is not None:
+                used += sum(1 for c in other.args["on"].find_all(exp.Column) if _alias_of(c, tables) == alias)
+        if not connected and used == 0:
+            out.append({"kind": "cartesian_join", "severity": "error", "message": (
+                f"[cartesian_join] table {target.name} (alias {alias}) is joined but no condition connects it "
+                f"to another table and no column of it is used, which multiplies the rows. Remove it or join "
+                f"it using the join paths.")})
+        elif connected and used == 0 and not select.find(exp.Star):
+            out.append({"kind": "unused_join", "severity": "warning", "message": (
+                f"[unused_join] table {target.name} is joined but none of its columns is used.")})
+
+
+def _squash(text: str) -> str:
+    """Lower case, digit runs without leading zeros, punctuation and spaces removed."""
+    return re.sub(r"[^a-z0-9]", "", re.sub(r"\d+", lambda m: str(int(m.group())), text.lower()))
+
+
+def _lint_hint(sql: str, question: str, out: list) -> None:
+    m = _HINT.search(question or "")
+    if not m:
+        return
+    wanted = []
+    for col, s1, s2, num in _HINT_CMP.findall(m.group(1)):
+        lit = s1 or s2 or num
+        if lit and lit not in ("0", "1"):
+            wanted.append((col, lit, bool(num)))
+    if not wanted:
+        return
+    flat_sql = _squash(sql)
+
+    def present(lit: str, numeric: bool) -> bool:
+        if numeric:
+            return re.search(r"(?<![\w.])" + re.escape(lit) + r"(?![\w.])", sql) is not None
+        if re.search(r"(?<![\w])" + re.escape(lit) + r"(?![\w])", sql, re.IGNORECASE):
+            return True                        # whole-word match: 'C' must not hit inside SELECT
+        # dates written differently ('2019-8-20' vs '2019-08-20') are the same value; only
+        # digit-bearing literals are compared this loosely, so 'C' never matches inside SELECT
+        return bool(re.search(r"\d", lit)) and len(lit) >= 6 and _squash(lit) in flat_sql
+    if not any(present(lit, numeric) for _, lit, numeric in wanted):
+        col, lit, numeric = wanted[0]
+        out.append({"kind": "hint_ignored", "severity": "error", "message": (
+            f"[hint_ignored] the Hint defines {col} with {'the number' if numeric else 'the value'} "
+            f"{lit!r}, but the query never uses it. Use the Hint's values and thresholds exactly.")})
+
+
+_NUM_TOKEN = re.compile(r"(?<![\w.])-?\d+(?:\.\d+)?(?![\w])")
+
+
+def _numbers(text: str) -> set[float]:
+    out = set()
+    for m in re.findall(r"\d+(?:\.\d+)?", text):
+        out.add(float(m))
+    return out
+
+
+def _lint_numbers(sql: str, question: str, out: list) -> None:
+    """Every number the question states is a filter, a threshold or a LIMIT. If the question has
+    numbers and NONE of them (as a value, a percentage or a year inside a date) is in the query,
+    the query cannot be answering that question. Conservative on purpose: one match is enough."""
+    q = (question or "").split("\nHint:")[0]
+    wanted = []
+    for tok in _NUM_TOKEN.findall(q):
+        v = abs(float(tok))
+        if v not in (0.0, 1.0):
+            wanted.append((tok, v))
+    if not wanted:
+        return
+    have = _numbers(sql)
+    runs = re.findall(r"\d+", sql)             # '201306' contains the year 2013 and the month 06
+    for tok, v in wanted:
+        if v in have or v / 100 in have or v * 100 in have:
+            return
+        if tok.isdigit() and len(tok) >= 2 and any(tok in run for run in runs):
+            return
+    out.append({"kind": "number_ignored", "severity": "error", "message": (
+        f"[number_ignored] the question gives the number {wanted[0][0]}, but the query uses none of the "
+        f"numbers in the question. Use it as the filter, threshold or LIMIT the question asks for.")})
+
+
+def lint_values(sql: str, mentions: list) -> list[dict]:
+    """mentions = [(table, column, stored_value)] found in the question (value index).
+    If the question names stored values and NONE of them appears in the query, the filter is missing."""
+    wanted = []
+    for _, col, val in mentions or []:
+        v = str(val)
+        if len(v) >= 3 and not v.replace(".", "").isdigit():
+            wanted.append((col, v))
+    if not wanted:
+        return []
+    low = sql.lower()
+    if any(v.lower() in low for _, v in wanted):
+        return []
+    col, v = wanted[0]
+    return [{"kind": "value_ignored", "severity": "error", "message": (
+        f"[value_ignored] the question mentions the stored value '{v}' (column {col}), but the query "
+        f"never filters on it. Filter on that column with the exact stored value.")}]
+
+
+
+def lint_sql(sql: str, question: str) -> list[dict]:
+    """Findings [{"kind", "severity": "error"|"warning", "message"}] for a query.
+    Pure and conservative: unparseable SQL gives no findings."""
+    try:
+        tree = sqlglot.parse_one(sql, read="sqlite")
+    except Exception:
+        return []
+    if tree is None:
+        return []
+    out: list[dict] = []
+    try:
+        for select in tree.find_all(exp.Select):
+            _lint_self_compare(select, out)
+            _lint_sum_text(select, out)
+            _lint_joins(select, out)
+        _lint_hint(sql, question, out)
+        _lint_numbers(sql, question, out)
+        if isinstance(tree, exp.Select) and _superlative_target(tree, question):
+            out.append({"kind": "superlative_group", "severity": "warning", "message": (
+                "[superlative_group] a 'which ... most/least' question is answered with an aggregate and "
+                "GROUP BY but no ORDER BY ... LIMIT 1.")})
+    except Exception:
+        return []
+    seen, unique = set(), []
+    for f in out:
+        if (f["kind"], f["message"]) not in seen:
+            seen.add((f["kind"], f["message"]))
+            unique.append(f)
+    return unique

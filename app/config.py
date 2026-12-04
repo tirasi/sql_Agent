@@ -17,6 +17,11 @@ load_dotenv()
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "ollama")
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
 OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434")
+# Ollama's own default context window is small and it silently drops the START of a
+# prompt that does not fit (the instructions + schema). Ask for a real window, and
+# give slow models a configurable timeout.
+OLLAMA_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "8192"))
+OLLAMA_TIMEOUT_S = int(os.getenv("OLLAMA_TIMEOUT_S", "120"))
 
 # Per-node model routing. Each graph node can use a different model sized
 # to what that step actually needs -- classification-style steps get a
@@ -86,3 +91,21 @@ AUTO_EXPOSE_SCHEMA = os.getenv("AUTO_EXPOSE_SCHEMA", "false").lower() in ("1", "
 # C10: with more tables than this, only the best-matching ones are shown to
 #      the router LLM, so the prompt stays small on big schemas.
 ROUTER_MAX_TABLES = int(os.getenv("ROUTER_MAX_TABLES", "20"))
+
+# --- Retry / back-tracking (see app/nodes/diagnose.py) ---
+# Retries are no longer "same prompt, temperature 0": each retry round samples at a
+# raised temperature (BASE + 0.2 per extra attempt, max 0.9).
+RETRY_BASE_TEMPERATURE = float(os.getenv("RETRY_BASE_TEMPERATURE", "0.4"))
+# How many earlier failed queries are shown to the model in a retry prompt.
+MAX_TRIED_SHOWN = int(os.getenv("MAX_TRIED_SHOWN", "3"))
+# Upper bound (characters) for the SQL prompt; the schema part is pruned to fit.
+# ~4 characters per token, so 12000 is roughly 3000 tokens.
+PROMPT_BUDGET_CHARS = int(os.getenv("PROMPT_BUDGET_CHARS", "12000"))
+
+# --- Mistake memory (app/sql/lessons.py) ---
+# Mistakes the validator catches are counted; once one has been seen LESSONS_MIN_COUNT
+# times, a one-line reminder is added to prompts for questions it applies to.
+LESSONS_ENABLED = os.getenv("LESSONS_ENABLED", "true").lower() in ("1", "true", "yes")
+LESSONS_FILE = os.getenv("LESSONS_FILE", "lessons.json")
+LESSONS_MIN_COUNT = int(os.getenv("LESSONS_MIN_COUNT", "2"))
+MAX_LESSONS_SHOWN = int(os.getenv("MAX_LESSONS_SHOWN", "3"))

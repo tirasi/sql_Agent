@@ -30,7 +30,7 @@ Rules:
   (a "who has the most/least ..." question means ORDER BY ... LIMIT 1).
 - Follow any "Hint:" in the question exactly; it defines terms and formats.
 
-{date_context}
+{lessons_block}{date_context}
 
 Schema:
 {schema_context}

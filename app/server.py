@@ -11,7 +11,7 @@ from pydantic import BaseModel
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.graph.nlq_sql_graph import build_graph
-from app.state.agent_state import AgentState, make_initial_state, make_turn
+from app.state.agent_state import make_initial_state, make_turn
 from app.config import SCHEMA_DATA_DIR, DEBUG_TRACE, HISTORY_TURNS
 from app.database.connection import is_column_readable
 import logging
@@ -57,7 +57,8 @@ def _save_turn(session_id: str | None, final_state: dict) -> None:
 # browser only when DEBUG_TRACE=true; always logged server-side.
 _DEBUG_ONLY_FIELDS = {"validation_error", "execution_error", "attempt_history",
                       "schema_context", "join_context", "table_selection",
-                      "candidates", "history"}
+                      "candidates", "history", "tried_sql", "error_signatures",
+                      "failure_detail", "schema_feedback", "value_hints", "semantic_failure"}
 
 
 def _public_state(node_state: dict) -> dict:

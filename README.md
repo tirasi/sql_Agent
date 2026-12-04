@@ -19,7 +19,24 @@ question
      or clarify           "did you mean 1) … 2) …?" when readings disagree
 ```
 
-Retries feed the specific error (plus a hint) back to the model; empty results are re-checked once.
+Every failure (validation, execution, empty/suspicious result, LLM timeout) goes to a `diagnose` node,
+which classifies it and picks the back-track instead of always re-asking the model:
+
+| Failure | Goes back to | Change |
+|---|---|---|
+| unknown column/table | `schema_retrieval` | widen the schema with the table that owns the column |
+| LLM timeout | `schema_retrieval` | smaller schema (fewer columns, then fewer tables) |
+| empty result | `value_resolve` → `sql_generation` | closest stored value is shown ("'notebooks' → 'Notebook'") |
+| NULL / many rows for a "how many" | `sql_generation` | `semantic_check` names the problem (acts once) |
+| syntax, alias, logic check | `sql_generation` | error named, alias fix named, tried queries listed |
+
+Retry rules: a repeated query is rejected and does not count as an attempt; retries run at a higher
+temperature; each strategy is used once per failure kind; the same failure twice stops early.
+`app/sql/improve.py` holds generic checks (self-comparing join, SUM/AVG on text, cartesian join,
+ignored Hint value, a number or stored value in the question that never reaches the query, "which … most" without ORDER BY/LIMIT 1) and `result_check.py` (NULL result, "how many" returning many rows, percentage outside 0–100, "top N" returning more than N rows). `app/sql/lessons.py` keeps counts of
+mistakes seen (`lessons.json`, gitignored; `LESSONS_ENABLED=0` for clean benchmarks) and adds a
+one-line reminder to the prompt once a mistake has happened twice. Graph picture: `docs/graph.md`
+(`python -m app.graph.render > docs/graph.md`).
 
 ## Setup
 
@@ -50,6 +67,7 @@ In `ask.py`: follow-up questions work, answer a clarifying question with its num
 python bench/run_benchmark.py --questions <mini_dev_sqlite.json> --db-root <dev_databases> --sample 100
 python bench/show_results.py --failed               # SQL of the latest run
 python bench/quick_eval.py                          # 23 questions on dummy.db (incl. safety)
+python bench/failure_report.py [--compare OLD.jsonl]   # failures by category, change vs an older run
 ```
 
 Scores BIRD Mini-Dev by execution accuracy (strict, best guess, lenient). Every run is added to
@@ -69,7 +87,7 @@ app/
   prompts/  state/  config.py
 schema_data/                       descriptions, synonyms, metrics, business rules, access policy for dummy.db
 bench/                             benchmark + eval scripts, lookback.md, results/
-tests/                             test_security.py (S1–S9), test_pipeline.py (C1–C11 + logic fixes)
+tests/                             security, pipeline, retry/back-tracking, SQL checks + lessons, failure report
 ```
 
 ## Safety
@@ -82,13 +100,12 @@ Database values are treated as data in prompts, and all values are escaped in th
 ## Configuration
 
 All settings are environment variables — see `.env.example` (models, `SQL_CANDIDATES`,
-`QUERY_TIMEOUT_MS`, `MAX_RESULT_ROWS`, `DEBUG_TRACE`, `REFERENCE_DATE`, `AUTO_EXPOSE_SCHEMA` …).
+`QUERY_TIMEOUT_MS`, `MAX_RESULT_ROWS`, `DEBUG_TRACE`, `REFERENCE_DATE`, `AUTO_EXPOSE_SCHEMA`, `OLLAMA_NUM_CTX`, `OLLAMA_TIMEOUT_S`,
+`RETRY_BASE_TEMPERATURE`, `PROMPT_BUDGET_CHARS`, `LESSONS_ENABLED` …).
 
-## License
+## Latest accuracy (BIRD Mini-Dev, 499 questions)
 
-MIT
-
-## latest accuracy
+```
 ================ BENCHMARK SUMMARY ================
 Questions scored     : 499  (skipped, gold SQL failed: 1)
 EX strict            :  33.7% (168/499)   <- clarifying question = wrong
@@ -120,4 +137,8 @@ By database:
 Confidence check (is the agent right more often when its candidates agree?):
   all candidates agreed :  46.4% (168/362)
   candidates disagreed  :   0.0% (0/2)
+```
 
+## License
+
+MIT

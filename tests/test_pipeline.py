@@ -54,7 +54,7 @@ def run(question, sql_replies, answer="ok", history=None, router='["customers","
 # ---------- C1: majority vote over candidate RESULTS ----------
 def test_c1_majority_beats_a_wrong_candidate():
     good = "SELECT name FROM customers WHERE city = 'Jaipur'"
-    bad = "SELECT name FROM customers"                       # dropped the filter
+    bad = "SELECT name FROM customers WHERE city <> 'Jaipur'"    # uses the value, wrong filter
     s = run("List customers from Jaipur", [fence(bad), fence(good), fence(good + " ORDER BY name")])
     assert sorted(r[0] for r in s["rows"]) == ["Asha Patel", "Meera Shah"]
     assert s["confidence"] == 0.67

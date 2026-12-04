@@ -8,3 +8,5 @@ venv/
 # benchmark outputs (bench/lookback.md and bench/results/runs.json ARE tracked)
 bench/results/*.jsonl
 bench/results/quick_eval_*.json
+# learned mistake counts (runtime data)
+lessons.json

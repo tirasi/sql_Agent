@@ -11,6 +11,14 @@ disagreement with no majority becomes a clarifying question (C9).
   the previous query + the problem.
 - If the user just picked a reading from a clarifying question, its SQL is
   reused directly -- no LLM call.
+- NO REPEATS: every query the model writes is remembered (canonical form: case,
+  whitespace and alias names ignored). A retry that returns a query already
+  tried is thrown away and regenerated once, at a higher temperature, with the
+  failed queries listed ("do not write these again"). If it repeats again the
+  graph stops (state["stuck"]) instead of burning another attempt. The one
+  exception is the empty-result re-check, where "same query again" is allowed.
+- Retry rounds sample at a RAISED temperature (RETRY_BASE_TEMPERATURE + 0.2 per
+  extra attempt), not at 0: the same prompt at 0 gives the same query.
 
 Prompt context added here:
 - C7: today's date and the stored date format, so "last month" works.
@@ -22,9 +30,12 @@ import os
 import re
 from datetime import date
 from app.state.agent_state import AgentState
-from app.llm.client import call_llm
-from app.config import SQL_CANDIDATES, REFERENCE_DATE
+from app.llm.client import call_llm, LLMTimeout
+from app.config import SQL_CANDIDATES, REFERENCE_DATE, RETRY_BASE_TEMPERATURE, MAX_TRIED_SHOWN
 from app.schema.catalog import get_catalog
+from app.sql import lessons
+from app.sql.diagnose import canonical_sql
+from app.sql.repair import aliases as sql_aliases
 
 PROMPTS_DIR = os.path.join(os.path.dirname(__file__), "..", "prompts")
 MAX_CANDIDATES = 5
@@ -157,10 +168,11 @@ def _date_context() -> str:
             f"date above, e.g. date('{d}', '-30 days'). Do not use date('now').")
 
 
-def error_hint(error: str | None) -> str:
+def error_hint(error: str | None, sql: str | None = None) -> str:
     """Turn a bare SQLite error into a concrete pointer. Small models often
     cannot fix 'no such column: T2.Consumption' from the message alone
-    (BIRD q1479 failed 3 times); naming the table that HAS the column does."""
+    (BIRD q1479 failed 3 times); naming the table that HAS the column does.
+    With the failed `sql`, the hint also names the alias to use instead."""
     if not error:
         return ""
     cat = get_catalog()
@@ -172,6 +184,22 @@ def error_hint(error: str | None) -> str:
             tip = f"Hint: column {col} exists in table(s): {', '.join(owners)}."
             if alias:
                 tip += f" In your query the alias {alias} does not point to that table; use the alias of {owners[0]}."
+            if sql:
+                amap = sql_aliases(sql)
+
+                def spelled(a: str) -> str:          # the alias exactly as the model wrote it
+                    m2 = re.search(r"\b" + re.escape(a) + r"\b", sql, re.IGNORECASE)
+                    return m2.group(0) if m2 else a
+                shown = ", ".join(f"{spelled(a)}={t}" for a, t in amap.items() if a != t.lower())
+                target = amap.get((alias or "").lower())
+                if target and target in cat and col.lower() not in {c.lower() for c in cat[target]["columns"]}:
+                    tip += f" Alias {alias} is table {target}, which has no column {col}."
+                usable = [a for a, t in amap.items() if t in owners and a != t.lower()] or \
+                         [t for t in amap.values() if t in owners]
+                if usable:
+                    tip += f" Write {spelled(usable[0])}.{col}."
+                if shown:
+                    tip += f" Aliases in your query: {shown}."
             return "\n" + tip
         return f"\nHint: no table has a column named {col}. Use only columns listed in the schema."
     m = re.search(r"no such table: (\S+)", error)
@@ -204,43 +232,60 @@ def _followup_context(state: AgentState) -> str:
             f"  Previous SQL: {' '.join(last['sql'].split())}\n")
 
 
-def sql_generation_node(state: AgentState) -> dict:
-    attempts = state.get("attempts", 0)
+def _one_line(sql: str, limit: int = 300) -> str:
+    flat = " ".join((sql or "").split())
+    return flat if len(flat) <= limit else flat[:limit] + " ..."
 
-    if state.get("chosen_sql") and attempts == 0:      # C9: user picked a reading
-        cands = [{"sql": state["chosen_sql"], "interpretation": state.get("chosen_interpretation"), "votes": 1}]
-        return {"candidates": cands, "sql_query": cands[0]["sql"], "attempts": 1,
-                "execution_error": None, "empty_result_retry": False}
 
-    question = state.get("resolved_input") or state["user_input"]
-    ctx = dict(
-        schema_context=state.get("schema_context") or "",
-        join_context=state.get("join_context") or "(single table -- no joins needed)",
-        date_context=_date_context(),
-        metric_context=_metric_context(state),
-        followup_context=_followup_context(state),
-    )
-    if state.get("empty_result_retry"):
-        problem = EMPTY_RESULT_HINT
-    else:
-        problem = state.get("validation_error") or state.get("execution_error")
+def _tried_block(state: AgentState, problem: str | None = None) -> str:
+    """The failed queries (newest first, at most MAX_TRIED_SHOWN) and why each failed."""
+    rows, seen = [], set()
+    last = state.get("sql_query")
+    if last and problem and state.get("attempts", 0) > 0:
+        rows.append((last, problem.strip().splitlines()[0]))
+        seen.add(canonical_sql(last))
+    for h in reversed(state.get("attempt_history") or []):
+        err, sql = h.get("error"), h.get("sql")
+        if not sql or not err or "in code" in err or err.startswith("logic fix"):
+            continue
+        key = canonical_sql(sql)
+        if key not in seen:
+            seen.add(key)
+            rows.append((sql, err))
+    rows = rows[:MAX_TRIED_SHOWN]
+    if not rows:
+        return ""
+    return ("\nALREADY TRIED (these did not work; do NOT write them again -- change the approach):\n" +
+            "\n".join(f"  {i}. {_one_line(sql)}\n     problem: {' '.join(str(err).split())[:160]}"
+                      for i, (sql, err) in enumerate(rows, 1)) + "\n")
 
-    if attempts == 0 or not problem:
-        system_prompt = _load_prompt("sql_generation.md").format(**ctx)
-        temps = [0.0] + [0.7] * max(0, SQL_CANDIDATES - 1)
-    else:
-        system_prompt = _load_prompt("sql_retry.md").format(
-            error=problem + error_hint(problem), previous_query=state.get("sql_query"), **ctx)
-        temps = [0.0]
 
-    # identical SQL from two calls is run once but counts as two votes:
-    # the model producing the same query again is evidence of agreement
+def _value_block(state: AgentState) -> str:
+    hints = state.get("value_hints") or []
+    if not hints:
+        return ""
+    return "\nVALUE CHECK (stored spelling found in the database):\n" + "\n".join(
+        f"  - {h['table']}.{h['column']} = '{h['wrong']}' matched nothing; the closest stored value is "
+        f"'{h['stored']}' -- use it exactly." for h in hints) + "\n"
+
+
+_RESET = {"retry_mode": None, "semantic_failure": None, "llm_timeout": False, "stuck": False, "value_hints": None}
+
+
+def _collect(system_prompt: str, question: str, temps: list[float]) -> tuple[list[dict], bool]:
+    """Run one call per temperature; identical SQL from two calls is run once but
+    counts as two votes (the model producing the same query again is evidence of
+    agreement). Returns (candidates, timed_out)."""
     cands, by_key = [], {}
     # "multi" = this query came from a reply that itself offered SEVERAL readings:
     # the model saw real ambiguity. Disagreement between single-reading replies
     # is just sampling noise (C9 only asks the user about the former).
     for call_no, t in enumerate(temps):
-        parsed = parse_candidates(call_llm(system_prompt, question, node_name="sql_generation", temperature=t))
+        try:
+            raw = call_llm(system_prompt, question, node_name="sql_generation", temperature=t)
+        except LLMTimeout:
+            return cands, True            # more calls on the same oversized prompt would time out too
+        parsed = parse_candidates(raw)
         multi = len(parsed) > 1
         for c in parsed:
             key = _norm_sql(c["sql"])
@@ -251,6 +296,71 @@ def sql_generation_node(state: AgentState) -> dict:
             elif len(cands) < MAX_CANDIDATES:
                 by_key[key] = {**c, "votes": 1, "call": call_no, "multi": multi}
                 cands.append(by_key[key])
+    return cands, False
+
+
+def sql_generation_node(state: AgentState) -> dict:
+    attempts = state.get("attempts", 0)
+
+    if state.get("chosen_sql") and attempts == 0:      # C9: user picked a reading
+        cands = [{"sql": state["chosen_sql"], "interpretation": state.get("chosen_interpretation"), "votes": 1}]
+        return {"candidates": cands, "sql_query": cands[0]["sql"], "attempts": 1,
+                "execution_error": None, "empty_result_retry": False,
+                "tried_sql": [canonical_sql(cands[0]["sql"])], **_RESET}
+
+    question = state.get("resolved_input") or state["user_input"]
+    empty_retry = bool(state.get("empty_result_retry"))
+    if empty_retry:
+        problem = EMPTY_RESULT_HINT
+    else:
+        problem = state.get("semantic_failure") or state.get("validation_error") or state.get("execution_error")
+    ctx = dict(
+        schema_context=state.get("schema_context") or "",
+        join_context=state.get("join_context") or "(single table -- no joins needed)",
+        date_context=_date_context(),
+        metric_context=_metric_context(state),
+        followup_context=_followup_context(state),
+        lessons_block=lessons.block(question, state.get("relevant_tables")),
+        tried_block="",
+        value_block=_value_block(state),
+    )
+
+    if attempts == 0 or not problem:
+        system_prompt = _load_prompt("sql_generation.md").format(**ctx)
+        temps = [0.0] + [0.7] * max(0, SQL_CANDIDATES - 1)
+    else:
+        ctx["tried_block"] = "" if empty_retry else _tried_block(state, problem)
+        system_prompt = _load_prompt("sql_retry.md").format(
+            error=problem + error_hint(problem, state.get("sql_query")),
+            previous_query=state.get("sql_query"), **ctx)
+        temp = RETRY_BASE_TEMPERATURE / 2 if empty_retry else min(0.9, RETRY_BASE_TEMPERATURE + 0.2 * (attempts - 1))
+        temps = [round(temp, 2)]
+
+    cands, timed_out = _collect(system_prompt, question, temps)
+    if timed_out and not cands:
+        # the model could not answer in time: diagnose retries with a smaller schema
+        return {"candidates": [], "execution_error": "LLM timeout: the model did not answer in time "
+                "(prompt too large or model too slow)", "llm_timeout": True,
+                **{k: v for k, v in _RESET.items() if k != "llm_timeout"}}
+
+    tried = set(state.get("tried_sql") or [])
+    if cands and tried and not empty_retry:
+        fresh = [c for c in cands if canonical_sql(c["sql"]) not in tried]
+        if not fresh:
+            # every query is one that already failed: ask again, once, with them listed
+            ctx["tried_block"] = _tried_block(state, problem) or (
+                f"\nALREADY TRIED (did not work): {_one_line(state.get('sql_query') or '')}\n")
+            ctx["tried_block"] += "Your last answer repeated one of them. Write a DIFFERENT query.\n"
+            again = _load_prompt("sql_retry.md").format(
+                error=(problem or "") + error_hint(problem, state.get("sql_query")),
+                previous_query=state.get("sql_query"), **ctx)
+            more, _ = _collect(again, question, [0.8])
+            fresh = [c for c in more if canonical_sql(c["sql"]) not in tried]
+            if not fresh:
+                lessons.record("repeated_query")
+                return {"candidates": [], "stuck": True, "execution_error": "the model only repeated queries "
+                        "that had already failed", **{k: v for k, v in _RESET.items() if k != "stuck"}}
+        cands = fresh
     if not cands:
         # the model answered in prose (a refusal, a question back ...) instead of SQL
         cands = [{"sql": "", "interpretation": None, "votes": 1}]
@@ -261,4 +371,6 @@ def sql_generation_node(state: AgentState) -> dict:
         "attempts": attempts + 1,
         "execution_error": None,      # clear stale errors from the previous round
         "empty_result_retry": False,
+        "tried_sql": [canonical_sql(c["sql"]) for c in cands if c["sql"]],
+        **_RESET,
     }

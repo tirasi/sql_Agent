@@ -11,6 +11,12 @@ Checks EVERY candidate query (C1) on a fresh read-only connection (S6):
       row, grouping by a full date for a "which year" question, ranking
       helper columns) -- app/sql/improve.py. The rewrite is used only if it
       still validates;
+  1d. lint_sql (app/sql/improve.py) rejects queries with a clearly wrong structure
+      (a join comparing a column with itself, SUM over a text column, a joined table
+      nothing uses, a Hint value ignored) with a NAMED complaint ("Logic check: ...").
+      Only on the first generation: if the retry still trips a rule, the query is
+      accepted as it is, so a rule that is wrong for some database costs one retry,
+      never the answer;
   2. C5: the machine-checkable business rules for the chosen tables pass
      (e.g. "how many customers" over orders must use COUNT(DISTINCT ...)).
      A violation is an ordinary error, so the retry loop fixes it.
@@ -28,7 +34,9 @@ from app.sql.validator import validate_sql
 from app.schema.retriever import check_rules
 from app.schema.catalog import readable_columns, get_catalog, get_relationships
 from app.sql.repair import repair_alias, repair_missing_join, repair_where_aggregate
-from app.sql.improve import improve_sql
+from app.sql.improve import improve_sql, lint_sql, lint_values
+from app.schema.value_index import find_value_mentions
+from app.sql import lessons
 
 REFUSALS = {
     "write": ("Refused: this agent is read-only. The request would modify the "
@@ -43,6 +51,10 @@ def validation_node(state: AgentState) -> dict:
     tables = state.get("relevant_tables") or []
     checked, history = [], []
 
+    try:
+        mentions = find_value_mentions(question)
+    except Exception:
+        mentions = []
     with readonly_connection() as conn:
         for c in state.get("candidates") or [{"sql": state.get("sql_query") or "", "interpretation": None}]:
             conn.last_denial = None
@@ -60,6 +72,8 @@ def validation_node(state: AgentState) -> dict:
                 history.append({"attempt": state.get("attempts", 0), "stage": "validation",
                                 "sql": c["sql"], "error": f"{error} -> {how}"})
                 c = {**c, "sql": fixed, "repaired": True}
+                if "alias" in how:
+                    lessons.record("alias_confusion")
                 conn.last_denial = None
                 ok, error = validate_sql(conn, c["sql"])
             denial = conn.last_denial if not ok else None
@@ -67,11 +81,22 @@ def validation_node(state: AgentState) -> dict:
                 improved, notes = improve_sql(c["sql"], question)
                 if notes:
                     conn.last_denial = None
-                    ok2, err2 = validate_sql(conn, improved)
+                    ok2, _ = validate_sql(conn, improved)
                     if ok2:
                         history.append({"attempt": state.get("attempts", 0), "stage": "validation",
                                         "sql": c["sql"], "error": "logic fix in code: " + "; ".join(notes)})
                         c = {**c, "sql": improved, "fixes": notes}
+                        if any(n.startswith("superlative_group") for n in notes):
+                            lessons.record("superlative_group")
+            if ok:
+                findings = lint_sql(c["sql"], question) + lint_values(c["sql"], mentions)
+                for f in findings:
+                    lessons.record(f["kind"])
+                hard = [f for f in findings if f["severity"] == "error"]
+                if hard and state.get("attempts", 0) < 2:
+                    ok, error = False, "Logic check: " + " ".join(f["message"] for f in hard)
+                elif findings:
+                    c = {**c, "lint": [f["kind"] for f in findings]}
             if ok:
                 rule_error = check_rules(question, c["sql"], tables)
                 if rule_error:

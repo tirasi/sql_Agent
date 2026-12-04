@@ -17,7 +17,14 @@ from app.config import (
     OLLAMA_HOST,
     NODE_MODELS_OLLAMA,
     NODE_MODELS_ANTHROPIC,
+    OLLAMA_NUM_CTX,
+    OLLAMA_TIMEOUT_S,
 )
+
+
+class LLMTimeout(RuntimeError):
+    """The model did not answer in time. Usually the prompt was too big, so the
+    graph retries with a smaller schema (see app/nodes/diagnose.py)."""
 
 
 def call_llm(system_prompt: str, user_message: str, node_name: str = "default",
@@ -69,9 +76,14 @@ def _call_ollama(system_prompt: str, user_message: str, model: str, node_name: s
                     {"role": "user", "content": user_message},
                 ],
                 "stream": False,
-                "options": {"temperature": temperature},
+                "options": {"temperature": temperature, "num_ctx": OLLAMA_NUM_CTX},
             },
-            timeout=120,
+            timeout=OLLAMA_TIMEOUT_S,
+        )
+    except requests.exceptions.ReadTimeout as e:
+        raise LLMTimeout(
+            f"[{node_name}] Ollama model '{model}' did not answer within {OLLAMA_TIMEOUT_S}s "
+            f"(prompt too large or model too slow). Original error: {e}"
         )
     except requests.exceptions.ConnectionError as e:
         raise RuntimeError(

@@ -9,7 +9,7 @@ import os
 import re
 from functools import lru_cache
 from app.config import SCHEMA_DATA_DIR
-from app.schema.catalog import get_catalog
+from app.schema.catalog import get_catalog, get_relationships
 from app.database.connection import is_column_readable, readonly_connection
 
 _EXAMPLES_PER_COLUMN = 3
@@ -41,21 +41,60 @@ def get_table_catalog_summary(table_names: list[str] | None = None) -> str:
                      for n in names if n in cat)
 
 
-def get_full_schema_context(table_names: list[str]) -> str:
+# schema_level -> (max columns shown per table, example values per column)
+_LEVELS = {0: (None, _EXAMPLES_PER_COLUMN), 1: (14, 2), 2: (7, 0)}
+
+
+def _key_columns(table: str) -> set[str]:
+    """Columns the model needs to JOIN on: ids and both ends of every foreign key."""
+    cols = {c.lower() for c in get_catalog().get(table, {}).get("columns", {})
+            if c.lower() == "id" or c.lower().endswith("id")}
+    for r in get_relationships():
+        if r["from_table"] == table:
+            cols.add(r["from_column"].lower())
+        if r["to_table"] == table:
+            cols.add(r["to_column"].lower())
+    return cols
+
+
+def _mentioned(col: str, q_forms: set[str]) -> bool:
+    parts = [p for p in re.split(r"[_\W]+|(?<=[a-z])(?=[A-Z])", col) if len(p) > 2]
+    return any(word_forms(p) & q_forms for p in parts)
+
+
+def get_full_schema_context(table_names: list[str], question: str | None = None, level: int = 0) -> str:
     """Column-level detail for the chosen tables + only the business rules
-    that apply to them (C5)."""
+    that apply to them (C5).
+
+    level 0 shows every readable column with example values. A wide table (a
+    BIRD table can have 30+ long column names) made the prompt so large that
+    small models timed out or lost the start of it, so levels 1 and 2 keep
+    only the columns that matter for THIS question: ones named in it, join
+    keys, then the rest in order -- with fewer or no example values."""
     cat = get_catalog()
+    max_cols, n_examples = _LEVELS.get(level, _LEVELS[0])
+    q_forms = set()
+    if question:
+        for w in re.findall(r"[A-Za-z]+", question.lower()):
+            q_forms |= word_forms(w)
     lines = []
     for name in table_names:
         if name not in cat:
             continue
         lines.append(f"TABLE {name}: {cat[name]['description']}")
         examples = column_examples(name)
-        for col, col_desc in cat[name]["columns"].items():
-            if is_column_readable(name, col):          # S3
-                ex = examples.get(col)
-                ex_txt = f"  (e.g. {', '.join(repr(v) for v in ex)})" if ex else ""
-                lines.append(f"  - {col}: {col_desc}{ex_txt}")
+        cols = [(c, d) for c, d in cat[name]["columns"].items() if is_column_readable(name, c)]     # S3
+        if max_cols and len(cols) > max_cols:
+            keys = _key_columns(name)
+            rank = {c: (0 if _mentioned(c, q_forms) else 1 if c.lower() in keys else 2) for c, _ in cols}
+            keep = {c for c, _ in sorted(cols, key=lambda cd: rank[cd[0]])[:max_cols]}     # stable sort
+            cols = [(c, d) for c, d in cols if c in keep]
+        for col, col_desc in cols:
+            ex = (examples.get(col) or [])[:n_examples]
+            if n_examples == 0 and _mentioned(col, q_forms):
+                ex = (examples.get(col) or [])[:2]       # a column the question names keeps its format hint
+            ex_txt = f"  (e.g. {', '.join(repr(v) for v in ex)})" if ex else ""
+            lines.append(f"  - {col}: {col_desc}{ex_txt}")
     rules = get_rules(table_names)
     if rules:
         lines.append("\nBUSINESS RULES:")

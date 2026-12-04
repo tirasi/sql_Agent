@@ -21,7 +21,7 @@ import threading                                                  # noqa: E402
 from app.database import connection                               # noqa: E402
 from app.database.connection import readonly_connection           # noqa: E402
 from app.sql.executor import execute_sql                          # noqa: E402
-from app.sql.validator import validate_sql, is_write_attempt, is_restricted_read  # noqa: E402
+from app.sql.validator import validate_sql                         # noqa: E402
 from app.nodes.intent_guard import is_write_request               # noqa: E402
 from app.nodes import response_generation as rg                   # noqa: E402
 from app.schema import value_index                                # noqa: E402

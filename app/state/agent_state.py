@@ -55,6 +55,24 @@ class AgentState(TypedDict):
     # response_generation / give_up output
     final_answer: Optional[str]
 
+    # --- back-tracking (diagnose node) ---
+    failure_kind: Optional[str]          # unknown_column | empty | lint | llm_timeout | ...
+    failure_detail: Optional[Dict[str, Any]]
+    retry_mode: Optional[str]            # what the router does next (see diagnose.py)
+    last_retry_mode: Optional[str]
+    retry_reason: Optional[str]          # why the graph gave up / accepted
+    schema_feedback: Optional[Dict[str, Any]]      # e.g. {"extra_tables": [...]} for widen_schema
+    schema_level: Optional[int]          # 0 full, 1 compact, 2 minimal
+    value_hints: Optional[List[Dict[str, Any]]]    # stored values closest to filters that matched nothing
+    semantic_failure: Optional[str]      # result looked wrong (all NULL, many rows for "how many")
+    semantic_retries: Optional[int]
+    stuck: Optional[bool]                # the model only produced queries it already tried
+    llm_timeout: Optional[bool]
+    # reducers: appended to, never overwritten
+    tried_sql: Annotated[List[str], operator.add]          # canonical form of every query the model wrote
+    error_signatures: Annotated[List[str], operator.add]   # one per diagnosed failure
+    retry_modes_used: Annotated[List[str], operator.add]   # "kind:mode" pairs already spent
+
     # Every attempt (SQL + error) is APPENDED here, never overwritten.
     # Annotated[..., operator.add] is a LangGraph "reducer": when a node
     # returns {"attempt_history": [entry]}, LangGraph does old + [entry]
@@ -98,6 +116,21 @@ def make_initial_state(question: str, history: Optional[List[Dict[str, Any]]] = 
         "truncated": None,
         "final_answer": None,
         "attempt_history": [],
+        "failure_kind": None,
+        "failure_detail": None,
+        "retry_mode": None,
+        "last_retry_mode": None,
+        "retry_reason": None,
+        "schema_feedback": None,
+        "schema_level": 0,
+        "value_hints": None,
+        "semantic_failure": None,
+        "semantic_retries": 0,
+        "stuck": False,
+        "llm_timeout": False,
+        "tried_sql": [],
+        "error_signatures": [],
+        "retry_modes_used": [],
     }
 
 
